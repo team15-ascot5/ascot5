@@ -332,6 +332,24 @@ class Spline2D(ctypes.Structure):
     ]
 
 
+class Quadtree2D(DataStruct):
+    """Python wrapper for the adaptive spline tree defined in interp_data.h."""
+
+    _fields_ = [
+        ("nx0", ctypes.c_int32),
+        ("ny0", ctypes.c_int32),
+        ("nfield", ctypes.c_int32),
+        ("n1", ctypes.c_int32),
+        ("n2", ctypes.c_int32),
+        ("xlim", ctypes.c_double * 2),
+        ("ylim", ctypes.c_double * 2),
+        ("root", ctypes.POINTER(ctypes.c_int32)),
+        ("tab1", ctypes.POINTER(ctypes.c_int32)),
+        ("c0", ctypes.POINTER(ctypes.c_double)),
+        ("cn", ctypes.POINTER(ctypes.c_double)),
+    ]
+
+
 class Spline3D(ctypes.Structure):
     """Python wrapper for the 3D spline-interpolator defined in interp.h."""
 

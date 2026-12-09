@@ -314,9 +314,10 @@ C reads these arrays from HDF5 as they are. Packing them into one aligned buffer
 
 ### 4.1 HDF5 (datasets, following the existing `spline2d.py` convention)
 
+Implemented by `a5py/data/bfield/quadtree2d.py` (`create_bfieldquadtree2d`). The counts nx0, ny0, nfield, N1 and N2 are not stored; they are read from the array shapes. A `format_version` dataset will be added when a second format exists (§9).
+
 | Dataset | dtype | Shape |
 |---|---|---|
-| `nx0`, `ny0`, `nnode` (N1, N2), `nfield`, `format_version` (= 1) | int32 | scalars / (2,) |
 | `rlim`, `zlim`, `axisrz`, `psilimits` | float64 | (2,) |
 | `root` | int32 | (nx0, ny0): level-1 node id or −1 |
 | `tab1` | int32 | (N1, 64): level-2 node id (stored as N1 + n2) or −1; k = 8·i + j |

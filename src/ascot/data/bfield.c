@@ -5,6 +5,7 @@
 #include "bfield_analytical.h"
 #include "bfield_cartesian.h"
 #include "bfield_linear3d.h"
+#include "bfield_quadtree2d.h"
 #include "bfield_spline2d.h"
 #include "bfield_spline3d.h"
 #include "bfield_stellarator.h"
@@ -34,6 +35,9 @@ void Bfield_free(Bfield *bfield)
     case BFIELD_STELLARATOR:
         BfieldStellarator_free(bfield->stellarator);
         break;
+    case BFIELD_QUADTREE2D:
+        BfieldQuadtree2D_free(bfield->quadtree2d);
+        break;
     }
 }
 
@@ -58,6 +62,9 @@ void Bfield_offload(Bfield *bfield)
         break;
     case BFIELD_STELLARATOR:
         BfieldStellarator_offload(bfield->stellarator);
+        break;
+    case BFIELD_QUADTREE2D:
+        BfieldQuadtree2D_offload(bfield->quadtree2d);
         break;
     }
 }
