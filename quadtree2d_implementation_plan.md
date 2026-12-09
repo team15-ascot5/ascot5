@@ -212,6 +212,106 @@ The builder always writes an **accuracy report** into the HDF5 file: the achieve
 
 ## 4. Data format
 
+### 4.0 What crosses the Python → C boundary
+
+Python hands C four things: a few numbers describing the box, two lookup tables saying where the fine patches are, and two arrays of numbers. How Python arrived at the numbers (B-spline weights, active sets, refinement decisions) stays on the Python side and never crosses over.
+
+1. **The box.** `rlim`, `zlim` (edges in R and z), `nx0`, `ny0` (coarse cells across and up), plus `psilimits` and `axisrz` as in `Spline2D`.
+2. **The coarse grid, `c0`.** An ordinary grid of points over the whole box. At each point, for each field (ψ − ψ_axis, F), it stores 4 numbers: value, d²/dR², d²/dz², d⁴/dR²dz². Shape `(nx0+1, ny0+1, nfield, 4)`.
+3. **The fine patches, `cn`.** A patch is a 9×9-point grid covering one coarser cell at 8× the resolution, with the same 4 numbers per point per field. Shape `(N1+N2, 9, 9, nfield, 4)`, all level-1 patches first, then all level-2 patches.
+4. **Where the patches are, `root` and `tab1`.**
+   - `root[i, j]`, one entry per coarse cell: −1 means "no patch, use the coarse grid"; otherwise the index of the level-1 patch covering that cell.
+   - `tab1[p, k]`, one entry per cell of level-1 patch `p` (k = 8·i + j): −1 means "use patch p"; otherwise the index of the level-2 patch covering that cell.
+
+```text
+point (R,z) → coarse cell → root says −1?  → use c0
+                                  else patch p → tab1 says −1? → use cn[p]
+                                                         else  → use cn[q]
+```
+
+Rules:
+- **A patch stores the actual field at its points, not a correction** to the coarser level. C never adds levels together; it finds the one cell containing the point and evaluates it (invariant I3, §2.2).
+- All arrays are plain `int32` or `float64`, C-contiguous, indexed **(R first, z second)**, as in `spline2d.py` and `interp2Dcomp.c`.
+- Second derivatives are in physical units (not scaled by h²), as in `interp2Dcomp.c`. A point shared by a coarse and a fine cell therefore holds the same four numbers at both levels.
+- `tab1` holds global patch indices in [N1, N1+N2), so `cn` is indexed with a single base.
+
+**The same data as a C struct** (one pointer per array, no packing; the HDF5 dataset `nnode` is `n1, n2`):
+
+```c
+#include <stdint.h>
+
+#define QT_NPT    9    /* points per patch edge (8 cells + 1) */
+#define QT_NCHILD 64   /* cells per patch (8 x 8)             */
+#define QT_NCOEF  4    /* f, f_RR, f_zz, f_RRzz               */
+
+typedef struct {
+    /* 1. The box */
+    int32_t nx0, ny0;        /* coarse cells in R and z                    */
+    int32_t nfield;          /* 2 = (psi - psi_axis, F), 4 = + dB_R, dB_z   */
+    int32_t n1, n2;          /* number of level-1 and level-2 patches      */
+    double  rlim[2], zlim[2];
+    double  psilimits[2], axisrz[2];
+
+    /* 2. Coarse grid: [nx0+1][ny0+1][nfield][4] */
+    double  *c0;
+
+    /* 3. Fine patches: [n1+n2][9][9][nfield][4], level 1 first, then level 2 */
+    double  *cn;
+
+    /* 4. Where the patches are */
+    int32_t *root;           /* [nx0][ny0]: -1 or level-1 patch index (0 .. n1-1)    */
+    int32_t *tab1;           /* [n1][64]:   -1 or level-2 patch index (n1 .. n1+n2-1) */
+} Quadtree2D;
+
+/* coefficient c (0..3) of field k at coarse point (i, j) */
+static inline double c0_at(const Quadtree2D *q, int i, int j, int k, int c) {
+    return q->c0[(((size_t)i * (q->ny0 + 1) + j) * q->nfield + k) * QT_NCOEF + c];
+}
+
+/* coefficient c of field k at point (i, j) of patch p */
+static inline double cn_at(const Quadtree2D *q, int p, int i, int j, int k, int c) {
+    return q->cn[((((size_t)p * QT_NPT + i) * QT_NPT + j) * q->nfield + k) * QT_NCOEF + c];
+}
+
+/* which level-1 patch covers coarse cell (i0, j0)?  -1 = none */
+static inline int32_t root_at(const Quadtree2D *q, int i0, int j0) {
+    return q->root[(size_t)i0 * q->ny0 + j0];
+}
+
+/* which level-2 patch covers cell (i, j) of level-1 patch p?  -1 = none */
+static inline int32_t tab1_at(const Quadtree2D *q, int p, int i, int j) {
+    return q->tab1[(size_t)p * QT_NCHILD + i * 8 + j];
+}
+```
+
+**Example:** a 4×4 coarse grid where cell (2, 1) is refined once, and cell (5, 3) of that patch is refined again.
+
+```c
+/* root: 4x4, all -1 except cell (2,1) -> patch 0 */
+int32_t root[4 * 4] = {
+    -1, -1, -1, -1,
+    -1, -1, -1, -1,
+    -1,  0, -1, -1,
+    -1, -1, -1, -1,
+};
+
+/* tab1: 1 patch x 64 cells, all -1 except cell (5,3) -> patch 1 (= n1 + 0) */
+int32_t tab1[1 * 64];
+for (int k = 0; k < 64; k++) tab1[k] = -1;
+tab1[5 * 8 + 3] = 1;
+
+Quadtree2D q = {
+    .nx0 = 4, .ny0 = 4, .nfield = 2, .n1 = 1, .n2 = 1,
+    .rlim = {4.0, 8.0}, .zlim = {-2.0, 2.0},
+    .c0   = c0_data,   /* 5*5*2*4   =  200 doubles, from HDF5 */
+    .cn   = cn_data,   /* 2*9*9*2*4 = 1296 doubles, from HDF5 */
+    .root = root,
+    .tab1 = tab1,
+};
+```
+
+C reads these arrays from HDF5 as they are. Packing them into one aligned buffer for the GPU (§4.3, §5.1) is done inside `_init` and does not change what Python writes. The Python evaluator (§3.4) reads the same arrays, so T4 tests the format itself.
+
 ### 4.1 HDF5 (datasets, following the existing `spline2d.py` convention)
 
 | Dataset | dtype | Shape |
