@@ -341,6 +341,8 @@ class BQuadtree2D(DataStruct):
         ("nfield", ctypes.c_size_t),
         ("n1", ctypes.c_size_t),
         ("n2", ctypes.c_size_t),
+        ("dx", ctypes.c_double),
+        ("dy", ctypes.c_double),
         ("xlim", ctypes.c_double * 2),
         ("ylim", ctypes.c_double * 2),
         ("root", ctypes.POINTER(ctypes.c_int)),

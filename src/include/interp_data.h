@@ -156,6 +156,8 @@ typedef struct
     size_t nfield;  /**< Fields stored at each point.                         */
     size_t n1;      /**< Number of level-1 patches.                           */
     size_t n2;      /**< Number of level-2 patches.                           */
+    double dx;      /**< Coarse cell size in x.                               */
+    double dy;      /**< Coarse cell size in y.                               */
     double xlim[2]; /**< Box limits in x.                                     */
     double ylim[2]; /**< Box limits in y.                                     */
     int *root;      /**< [nx0][ny0]: -1 or level-1 patch in [0, n1).          */

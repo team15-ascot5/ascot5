@@ -40,10 +40,7 @@ init_fun("BfieldQuadtree2D_free", ctypes.POINTER(Struct))
 
 @Leaf.register
 class BfieldQuadtree2D(InputVariant):
-    """Axisymmetric tokamak field stored in an adaptive spline tree.
-
-    Evaluation in libascot is not implemented yet.
-    """
+    """Axisymmetric tokamak field stored in an adaptive spline tree."""
 
     _cdata: Optional[Struct]
 

@@ -34,8 +34,8 @@
  * @return Zero if the initialization succeeded.
  */
 int BfieldQuadtree2D_init(
-    BfieldQuadtree2D *bfield, size_t nx0, size_t ny0, size_t nfield,
-    size_t n1, size_t n2, double rlim[2], double zlim[2], real axisrz[2],
+    BfieldQuadtree2D *bfield, size_t nx0, size_t ny0, size_t nfield, size_t n1,
+    size_t n2, double rlim[2], double zlim[2], real axisrz[2],
     real psilimits[2], int *root, int *tab1, double *c0, double *cn);
 
 /**
@@ -54,4 +54,82 @@ void BfieldQuadtree2D_free(BfieldQuadtree2D *bfield);
  * @param bfield The struct to offload.
  */
 void BfieldQuadtree2D_offload(BfieldQuadtree2D *bfield);
+
+GPU_DECLARE_TARGET_SIMD_UNIFORM(bfield)
+/**
+ * Evaluate poloidal flux.
+ *
+ * @param psi Evaluated poloidal flux [Wb/rad].
+ * @param r R coordinate of the query point [m].
+ * @param z z coordinate of the query point [m].
+ * @param bfield The magnetic field data.
+ *
+ * @return Zero if the evaluation succeeded.
+ */
+err_t BfieldQuadtree2D_eval_psi(
+    real psi[1], real r, real z, BfieldQuadtree2D *bfield);
+DECLARE_TARGET_END
+
+GPU_DECLARE_TARGET_SIMD_UNIFORM(bfield)
+/**
+ * Evaluate poloidal flux and its derivatives.
+ *
+ * @param psi_dpsi Evaluated poloidal flux and it's derivatives [Wb/rad].
+ *        Layout: [psi, dpsi/dr, dpsi/dphi, dpsi/dz].
+ * @param r R coordinate of the query point [m].
+ * @param z z coordinate of the query point [m].
+ * @param bfield The magnetic field data.
+ *
+ * @return Zero if the evaluation succeeded.
+ */
+err_t BfieldQuadtree2D_eval_psi_dpsi(
+    real psi_dpsi[4], real r, real z, BfieldQuadtree2D *bfield);
+DECLARE_TARGET_END
+
+GPU_DECLARE_TARGET_SIMD_UNIFORM(bfield)
+/**
+ * Evaluate magnetic field vector.
+ *
+ * @param b Evaluated magnetic field vector [T].
+ *        Layout: [br, bphi, bz].
+ * @param r R coordinate of the query point [m].
+ * @param z z coordinate of the query point [m].
+ * @param bfield The magnetic field data.
+ *
+ * @return Zero if the evaluation succeeded.
+ */
+err_t BfieldQuadtree2D_eval_b(
+    real b[3], real r, real z, BfieldQuadtree2D *bfield);
+DECLARE_TARGET_END
+
+GPU_DECLARE_TARGET_SIMD_UNIFORM(bfield)
+/**
+ * Evaluate magnetic field vector and its derivatives.
+ *
+ * @param b_db Evaluated magnetic field vector and its derivatives [T].
+ *        Layout: [br, bphi, bz, dbr/dr, dbr/dphi, dbrdz, dbphi/dr, dbphi/dphi,
+ *        dbphi/dz, dbz/dr, dbz/dphi, dbz/dz].
+ * @param r R coordinate of the query point [m].
+ * @param z z coordinate of the query point [m].
+ * @param bfield The magnetic field data.
+ *
+ * @return Zero if the evaluation succeeded.
+ */
+err_t BfieldQuadtree2D_eval_b_db(
+    real b_db[12], real r, real z, BfieldQuadtree2D *bfield);
+DECLARE_TARGET_END
+
+GPU_DECLARE_TARGET_SIMD_UNIFORM(bfield)
+/**
+ * Evaluate the magnetic axis (R, z) coordinates.
+ *
+ * Returns the position stored in the struct.
+ *
+ * @param rz Evaluated axis coordinates [m].
+ * @param bfield The magnetic field data.
+ *
+ * @return Zero if the evaluation succeeded.
+ */
+err_t BfieldQuadtree2D_eval_axisrz(real rz[2], BfieldQuadtree2D *bfield);
+DECLARE_TARGET_END
 #endif
