@@ -27,7 +27,7 @@ MAX_ZOOM = 2
 SFINE = LOG2DIM * MAX_ZOOM  # 6 bits per coarse cell (h0 / 64)
 
 EndCondition = Literal["not-a-knot", "natural"]
-TargetFunc = Callable[[np.ndarray, np.ndarray], np.ndarray]
+TargetFunc = Callable[..., np.ndarray]
 
 
 class Quadtree2DData(NamedTuple):
@@ -715,7 +715,9 @@ def wrap_gridded_fields(
     Returns
     -------
     target : callable
-        ``target(r, z) -> np.ndarray`` of shape ``(*r.shape, len(fields))``.
+        ``target(r, z, dr=0, dz=0) -> np.ndarray`` of shape
+        ``(*r.shape, len(fields))``, where ``dr`` and ``dz`` are the orders of
+        the derivatives with respect to R and z.
     """
     splines = [
         RectBivariateSpline(rgrid, zgrid, np.asarray(f, dtype=np.float64),
@@ -723,14 +725,18 @@ def wrap_gridded_fields(
         for f in fields
     ]
 
-    def _target(r: np.ndarray, z: np.ndarray) -> np.ndarray:
+    def _target(
+            r: np.ndarray, z: np.ndarray, dr: int = 0, dz: int = 0,
+            ) -> np.ndarray:
         r_arr = np.asarray(r, dtype=np.float64)
         z_arr = np.asarray(z, dtype=np.float64)
         out = np.empty(r_arr.shape + (len(splines),), dtype=np.float64)
         r_flat = r_arr.ravel()
         z_flat = z_arr.ravel()
         for idx, spl in enumerate(splines):
-            out[..., idx] = spl.ev(r_flat, z_flat).reshape(r_arr.shape)
+            out[..., idx] = spl.ev(
+                r_flat, z_flat, dx=dr, dy=dz
+            ).reshape(r_arr.shape)
         return out
 
     return _target
@@ -897,3 +903,424 @@ def build_quadtree2d(
         cn[n1:] = c_l0 + c_l1 + c_l2
 
     return Quadtree2DData(root=root, tab1=tab1, c0=c0, cn=cn)
+
+
+TOLERANCES = {"psi": 1e-6, "b": 1e-5, "jac": 1e-4}
+"""Default maximum errors of :func:`build_quadtree2d_adaptive`.
+
+``psi``: abs(delta psi) / abs(psi_sep - psi_axis).
+``b``: abs(delta B) / abs(B).
+``jac``: 1 m * abs(delta grad B) / abs(B).
+"""
+
+_GAUSS2 = 0.5 + np.array([-0.5, 0.5]) / np.sqrt(3.0)
+# Halving the grid spacing divides the error of a cubic spline by 16, 8 and 4
+# for the values, first and second derivatives, which psi, B and grad B are
+_HALVING_DIVISOR = np.array([15.0, 7.0, 3.0])
+
+
+def field_quantities(
+        target: TargetFunc, r: np.ndarray, z: np.ndarray,
+        ) -> dict[str, np.ndarray]:
+    """Evaluate psi, B and its R and z derivatives as the C code computes them.
+
+    Parameters
+    ----------
+    target : callable
+        ``target(r, z, dr, dz)`` returning the fields
+        ``(psi - psi_axis, F = R*Bphi[, residual B_R, B_z])`` or their
+        derivatives, as returned by :func:`wrap_gridded_fields`.
+    r, z : np.ndarray
+        Query points ``(n,)``.
+
+    Returns
+    -------
+    quantities : dict
+        ``"psi"`` (n,), ``"b"`` (n, 3) as ``(B_R, B_phi, B_z)`` and ``"jac"``
+        (n, 6) as ``(dB_R/dR, dB_R/dz, dB_phi/dR, dB_phi/dz, dB_z/dR,
+        dB_z/dz)``.
+    """
+    f = {
+        (i, j): target(r, z, dr=i, dz=j)
+        for i, j in ((0, 0), (1, 0), (0, 1), (2, 0), (0, 2), (1, 1))
+    }
+    psi_r, psi_z = f[1, 0][:, 0], f[0, 1][:, 0]
+    b = np.stack([-psi_z / r, f[0, 0][:, 1] / r, psi_r / r], axis=-1)
+    jac = np.stack([
+        psi_z / r**2 - f[1, 1][:, 0] / r,
+        -f[0, 2][:, 0] / r,
+        f[1, 0][:, 1] / r - f[0, 0][:, 1] / r**2,
+        f[0, 1][:, 1] / r,
+        -psi_r / r**2 + f[2, 0][:, 0] / r,
+        f[1, 1][:, 0] / r,
+    ], axis=-1)
+    if f[0, 0].shape[-1] == 4:
+        b[:, 0] += f[0, 0][:, 2]
+        b[:, 2] += f[0, 0][:, 3]
+        jac[:, 0] += f[1, 0][:, 2]
+        jac[:, 1] += f[0, 1][:, 2]
+        jac[:, 4] += f[1, 0][:, 3]
+        jac[:, 5] += f[0, 1][:, 3]
+    return {"psi": f[0, 0][:, 0], "b": b, "jac": jac}
+
+
+def _errors(
+        quantities: dict[str, np.ndarray],
+        reference: dict[str, np.ndarray],
+        psinorm: float,
+        ) -> np.ndarray:
+    """Return the errors ``(n, 3)`` of psi, B and grad B (see TOLERANCES)."""
+    bnorm = np.linalg.norm(reference["b"], axis=-1)
+    return np.stack([
+        np.abs(quantities["psi"] - reference["psi"]) / psinorm,
+        np.linalg.norm(quantities["b"] - reference["b"], axis=-1) / bnorm,
+        np.linalg.norm(quantities["jac"] - reference["jac"], axis=-1) / bnorm,
+    ], axis=-1)
+
+
+def estimate_input_accuracy(
+        rgrid: np.ndarray,
+        zgrid: np.ndarray,
+        fields: list[np.ndarray],
+        nx0: int,
+        ny0: int,
+        psinorm: float,
+        ) -> np.ndarray:
+    """Estimate how accurately the interpolant of gridded fields represents
+    the true field, for each coarse cell.
+
+    The fields are also interpolated from every other grid point, and the two
+    interpolants are compared. Halving the grid spacing reduces the error of a
+    cubic spline by known factors, from which the error of the full grid
+    follows.
+
+    Parameters
+    ----------
+    rgrid, zgrid : np.ndarray
+        Uniform grids of the fields, which also span the box of the tree.
+    fields : list[np.ndarray]
+        ``(psi - psi_axis, F[, residual B_R, B_z])`` on the grid.
+    nx0, ny0 : int
+        Number of coarse cells in R and z.
+    psinorm : float
+        Normalization of the psi error, ``abs(psi_sep - psi_axis)``.
+
+    Returns
+    -------
+    accuracy : np.ndarray
+        Estimated errors ``(nx0, ny0, 3)`` of psi, B and grad B (normalized as
+        in TOLERANCES), or zero where the grid is too small to tell.
+    """
+    accuracy = np.zeros((nx0, ny0, 3))
+    if rgrid.size < 7 or zgrid.size < 7:
+        return accuracy
+    full = wrap_gridded_fields(rgrid, zgrid, fields)
+    half = wrap_gridded_fields(
+        rgrid[::2], zgrid[::2], [f[::2, ::2] for f in fields]
+    )
+
+    # The errors of the derivatives are smallest at the grid points, so the
+    # interpolants are compared at the grid points and midway between them,
+    # within the range of the half grid
+    r, z = (
+        np.linspace(g[0], g[n], 2 * n + 1)
+        for g, n in ((rgrid, 2 * ((rgrid.size - 1) // 2)),
+                     (zgrid, 2 * ((zgrid.size - 1) // 2)))
+    )
+    r, z = (x.ravel() for x in np.meshgrid(r, z, indexing="ij"))
+    error = _errors(
+        field_quantities(half, r, z), field_quantities(full, r, z), psinorm
+    ) / _HALVING_DIVISOR
+
+    i0 = np.clip(
+        ((r - rgrid[0]) / (rgrid[-1] - rgrid[0]) * nx0).astype(np.int64),
+        0, nx0 - 1,
+    )
+    j0 = np.clip(
+        ((z - zgrid[0]) / (zgrid[-1] - zgrid[0]) * ny0).astype(np.int64),
+        0, ny0 - 1,
+    )
+    np.maximum.at(accuracy, (i0, j0), error)
+    return accuracy
+
+
+def _leaf_cells(root: np.ndarray, tab1: np.ndarray) -> np.ndarray:
+    """Return the leaf cells as rows ``(level, x, y)``, where ``(x, y)`` is the
+    lower corner in units of the coarse cell size."""
+    n1 = tab1.shape[0]
+    i0, j0 = np.nonzero(root < 0)
+    cells = [np.column_stack((np.zeros(i0.size), i0, j0))]
+
+    i0, j0 = np.nonzero(root >= 0)
+    sub = tab1[root[i0, j0]]
+    p, k = np.nonzero(sub < 0)
+    cells.append(np.column_stack((
+        np.ones(p.size), i0[p] + (k // DIM) / DIM, j0[p] + (k % DIM) / DIM,
+    )))
+
+    p, k = np.nonzero(sub >= n1)
+    k2 = np.arange(NCHILD)
+    x = (i0[p] + (k // DIM) / DIM)[:, None] + (k2 // DIM)[None, :] / DIM**2
+    y = (j0[p] + (k % DIM) / DIM)[:, None] + (k2 % DIM)[None, :] / DIM**2
+    cells.append(np.column_stack((
+        np.full(x.size, 2.0), x.ravel(), y.ravel(),
+    )))
+    return np.concatenate(cells)
+
+
+def _sample_points(
+        cells: np.ndarray,
+        nsub0: tuple[int, int],
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return sample points ``(x, y)`` in coarse-cell units and the index of
+    the cell of each point.
+
+    Each cell is sampled at its corners, edge midpoints and 2x2 Gauss points.
+    Coarse cells are also sampled at ``nsub0`` subdivisions per axis, so that
+    the input data is sampled at its own resolution.
+    """
+    xs, ys, ids = [], [], []
+    for level in range(MAX_ZOOM + 1):
+        idx = np.nonzero(cells[:, 0] == level)[0]
+        if idx.size == 0:
+            continue
+        nsub = nsub0 if level == 0 else (2, 2)
+        tx, ty = (
+            np.union1d(np.linspace(0.0, 1.0, n + 1), _GAUSS2) for n in nsub
+        )
+        tx, ty = np.meshgrid(tx, ty, indexing="ij")
+        size = float(DIM) ** -level
+        xs.append((cells[idx, 1, None] + size * tx.ravel()[None, :]).ravel())
+        ys.append((cells[idx, 2, None] + size * ty.ravel()[None, :]).ravel())
+        ids.append(np.repeat(idx, tx.size))
+    return np.concatenate(xs), np.concatenate(ys), np.concatenate(ids)
+
+
+def _refinement(
+        cells: np.ndarray,
+        root: np.ndarray,
+        tab1: np.ndarray,
+        max_zoom: int,
+        ) -> tuple[list, list, list]:
+    """Decide how to refine each cell.
+
+    Returns, for each cell, a list of coarse cells to refine to level 1, a list
+    of level-1 cells to refine to level 2 (both as integer index pairs in
+    their level), and the reason if the cell cannot be refined further.
+
+    Within 3 cells of an inner edge of a refined region, a finer level corrects
+    the field only partly, so there the region is widened instead.
+    """
+    nx0, ny0 = root.shape
+    nx1, ny1 = nx0 * DIM, ny0 * DIM
+    n1 = tab1.shape[0]
+
+    def in_omega2(i1: int, j1: int) -> bool:
+        p = root[i1 // DIM, j1 // DIM]
+        return p >= 0 and tab1[p, (i1 % DIM) * DIM + j1 % DIM] >= n1
+
+    def l2_allowed(i1: int, j1: int) -> bool:
+        return 3 <= i1 <= nx1 - 4 and 3 <= j1 <= ny1 - 4
+
+    near = [(di, dj) for di in range(-3, 4) for dj in range(-3, 4)]
+    to_l1, to_l2, reasons = [], [], []
+    for level, x, y in cells:
+        add1, add2, reason = [], [], None
+        if level == 0:
+            if max_zoom >= 1:
+                add1.append((int(x), int(y)))
+            else:
+                reason = "max zoom"
+        elif level == 1:
+            i1, j1 = int(round(x * DIM)), int(round(y * DIM))
+            add1 = sorted({
+                ((i1 + di) // DIM, (j1 + dj) // DIM) for di, dj in near
+                if 0 <= i1 + di < nx1 and 0 <= j1 + dj < ny1
+                and root[(i1 + di) // DIM, (j1 + dj) // DIM] < 0
+            })
+            if not add1:
+                if max_zoom < 2:
+                    reason = "max zoom"
+                elif not l2_allowed(i1, j1):
+                    reason = "box edge"
+                else:
+                    add2.append((i1, j1))
+        else:
+            i2, j2 = int(round(x * DIM**2)), int(round(y * DIM**2))
+            near1 = {
+                ((i2 + di) // DIM, (j2 + dj) // DIM) for di, dj in near
+                if 0 <= i2 + di < nx1 * DIM and 0 <= j2 + dj < ny1 * DIM
+            }
+            add2 = sorted(
+                c for c in near1 if not in_omega2(*c) and l2_allowed(*c)
+            )
+            if not add2:
+                reason = (
+                    "box edge" if any(not in_omega2(*c) for c in near1)
+                    else "max zoom"
+                )
+        to_l1.append(add1)
+        to_l2.append(add2)
+        reasons.append(reason)
+    return to_l1, to_l2, reasons
+
+
+# pylint: disable=too-many-arguments, too-many-locals
+def build_quadtree2d_adaptive(
+    target: TargetFunc,
+    rlim: np.ndarray,
+    zlim: np.ndarray,
+    nx0: int,
+    ny0: int,
+    evaluate_tree: Callable[
+        [Quadtree2DData, np.ndarray, np.ndarray], dict[str, np.ndarray]
+    ],
+    psinorm: float,
+    accuracy: Optional[np.ndarray] = None,
+    tolerances: Optional[dict[str, float]] = None,
+    l1_points: Optional[np.ndarray] = None,
+    l2_points: Optional[np.ndarray] = None,
+    max_zoom: int = MAX_ZOOM,
+    input_step: Optional[tuple[float, float]] = None,
+    end_condition: EndCondition = "not-a-knot",
+    max_passes: int = 10,
+) -> tuple[Quadtree2DData, dict]:
+    """Build a quadtree refined wherever its error exceeds the tolerance.
+
+    Each pass builds the tree with :func:`build_quadtree2d`, compares it with
+    the target in every leaf cell, and refines the cells whose error exceeds
+    half the tolerance. The passes end when no cell needs refining or none can
+    be refined further.
+
+    Parameters
+    ----------
+    target : callable
+        ``target(r, z, dr, dz)`` returning ``(psi - psi_axis, F[, residual
+        B_R, B_z])`` or their derivatives (see :func:`wrap_gridded_fields`).
+    rlim, zlim : np.ndarray
+        Box limits.
+    nx0, ny0 : int
+        Number of coarse cells in R and z.
+    evaluate_tree : callable
+        ``evaluate_tree(tree, r, z)`` returning the quantities of the tree as
+        :func:`field_quantities` does, with psi relative to psi_axis.
+    psinorm : float
+        Normalization of the psi error, ``abs(psi_sep - psi_axis)``.
+    accuracy : np.ndarray, *optional*
+        Accuracy of the target ``(nx0, ny0, 3)`` from
+        :func:`estimate_input_accuracy`. The tolerance in each coarse cell is
+        at least twice this.
+    tolerances : dict, *optional*
+        Maximum errors, with keys and defaults as in :data:`TOLERANCES`.
+    l1_points, l2_points : np.ndarray, *optional*
+        ``(N, 2)`` points ``(R, z)`` refined to level 1 or 2 regardless of
+        the error.
+    max_zoom : int, *optional*
+        Finest level that may be used (0, 1 or 2).
+    input_step : tuple, *optional*
+        Grid spacing ``(dR, dz)`` of the target data, used to sample coarse
+        cells at the resolution of the data.
+    end_condition : {"not-a-knot", "natural"}, *optional*
+        End condition for the level-0 cubic spline.
+    max_passes : int, *optional*
+        Maximum number of passes.
+
+    Returns
+    -------
+    tree : Quadtree2DData
+        The refined tree.
+    report : dict
+        ``"passes"``, ``"n1"``, ``"n2"``, ``"memory"`` (bytes),
+        ``"max_error"`` (per level, the largest error of each quantity),
+        ``"limited_by_input"`` (number of coarse cells whose tolerance was
+        raised to the accuracy of the input), and ``"unmet"``: the cells whose
+        error exceeds their tolerance, each as a dict with ``"level"``,
+        ``"r"``, ``"z"``, ``"quantity"``, ``"error"``, ``"tolerance"`` and
+        ``"reason"`` (``"max zoom"``, ``"box edge"`` or ``"pass limit"``).
+    """
+    rlim = np.asarray(rlim, dtype=np.float64)
+    zlim = np.asarray(zlim, dtype=np.float64)
+    h0 = np.array([(rlim[1] - rlim[0]) / nx0, (zlim[1] - zlim[0]) / ny0])
+    lo = np.array([rlim[0], zlim[0]])
+    tol = np.array([
+        (tolerances or {}).get(k, v) for k, v in TOLERANCES.items()
+    ])
+    if accuracy is None:
+        accuracy = np.zeros((nx0, ny0, 3))
+    cell_tol = np.maximum(tol, 2 * accuracy)
+    nsub0 = (2, 2) if input_step is None else tuple(
+        max(2, int(np.ceil(2 * h / s))) for h, s in zip(h0, input_step)
+    )
+
+    def as_set(points):
+        if points is None:
+            return set()
+        return {tuple(p) for p in np.asarray(points).reshape(-1, 2)}
+
+    points1, points2 = as_set(l1_points), as_set(l2_points)
+    for npass in range(1, max_passes + 1):
+        tree = build_quadtree2d(
+            target, rlim, zlim, nx0, ny0,
+            np.array(sorted(points1)).reshape(-1, 2),
+            np.array(sorted(points2)).reshape(-1, 2),
+            end_condition=end_condition,
+        )
+        cells = _leaf_cells(tree.root, tree.tab1)
+        x, y, ids = _sample_points(cells, nsub0)
+        r, z = lo[0] + x * h0[0], lo[1] + y * h0[1]
+        error = _errors(
+            evaluate_tree(tree, r, z), field_quantities(target, r, z), psinorm,
+        )
+        cell_error = np.zeros((cells.shape[0], 3))
+        np.maximum.at(cell_error, ids, error)
+        tol_of_cell = cell_tol[
+            np.minimum(cells[:, 1].astype(np.int64), nx0 - 1),
+            np.minimum(cells[:, 2].astype(np.int64), ny0 - 1),
+        ]
+
+        flagged = np.nonzero(np.any(cell_error > 0.5 * tol_of_cell, axis=1))[0]
+        to_l1, to_l2, reasons = _refinement(
+            cells[flagged], tree.root, tree.tab1, max_zoom
+        )
+        # Refine at the centres of the requested cells
+        new1 = {
+            tuple(lo + (np.array(c) + 0.5) * h0)
+            for cs in to_l1 for c in cs
+        } - points1
+        new2 = {
+            tuple(lo + (np.array(c) + 0.5) * h0 / DIM)
+            for cs in to_l2 for c in cs
+        } - points2
+        if not new1 and not new2 or npass == max_passes:
+            break
+        points1 |= new1
+        points2 |= new2
+
+    reason_of = dict(zip(flagged, reasons))
+    unmet = []
+    for c in np.nonzero(np.any(cell_error > tol_of_cell, axis=1))[0]:
+        q = int(np.argmax(cell_error[c] / tol_of_cell[c]))
+        unmet.append({
+            "level": int(cells[c, 0]),
+            "r": lo[0] + (cells[c, 1] + 0.5 * DIM ** -cells[c, 0]) * h0[0],
+            "z": lo[1] + (cells[c, 2] + 0.5 * DIM ** -cells[c, 0]) * h0[1],
+            "quantity": list(TOLERANCES)[q],
+            "error": cell_error[c, q],
+            "tolerance": tol_of_cell[c, q],
+            "reason": reason_of.get(c) or "pass limit",
+        })
+    report = {
+        "passes": npass,
+        "n1": tree.tab1.shape[0],
+        "n2": tree.cn.shape[0] - tree.tab1.shape[0],
+        "memory": sum(a.nbytes for a in tree),
+        "max_error": {
+            level: dict(zip(
+                TOLERANCES, cell_error[cells[:, 0] == level].max(axis=0)
+            ))
+            for level in range(MAX_ZOOM + 1) if np.any(cells[:, 0] == level)
+        },
+        "limited_by_input": int(np.sum(np.any(cell_tol > tol, axis=-1))),
+        "unmet": unmet,
+    }
+    return tree, report

@@ -1,6 +1,7 @@
 """Package for generating inputs from templates and imported data."""
 
 from .transmute import TransmuteAnalyticalBfieldToSplines
+from .quadtree import GriddedBfieldToQuadtree
 from .analyticalinputs import (
     FlatPlasma,
     PremadeMagneticField,
@@ -11,6 +12,7 @@ from .optionsxml import make_simple_type, make_element_block, doc, make_schema
 
 __all__ = [
     "TransmuteAnalyticalBfieldToSplines",
+    "GriddedBfieldToQuadtree",
     "PremadeMagneticField",
     "FlatPlasma",
     "PoincareMarker",

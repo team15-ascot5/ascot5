@@ -11,8 +11,12 @@ from a5py.libascot import BQuadtree2D, LIBASCOT, init_fun
 from a5py.physlib.quadtree2d import (
     DIM,
     build_quadtree2d,
+    estimate_input_accuracy,
+    field_quantities,
     wrap_gridded_fields,
 )
+from a5py.engine.interpolate import evaluate
+from a5py.templates import GriddedBfieldToQuadtree
 
 init_fun(
     "BQuadtree2D_init",
@@ -349,7 +353,8 @@ def test_create_bfieldquadtree2d(ascot, helpers, with_dbrz, refine_mode):
     elif refine_mode == "l2":
         kwargs["l2_points"] = np.array([[5.5, 0.4]]) * unyt.m
 
-    obj = ascot.data.create_bfieldquadtree2d(**kwargs)
+    data = GriddedBfieldToQuadtree(ascot, **kwargs, adaptive=False).data
+    obj = ascot.data.create_bfieldquadtree2d(**data)
     out = obj.export()
     assert set(out.keys()) == {
         "rlim", "zlim", "axisrz", "psilimits", "root", "tab1", "c0", "cn",
@@ -409,6 +414,11 @@ def test_create_bfieldquadtree2d(ascot, helpers, with_dbrz, refine_mode):
     assert not obj.c0.flags.writeable
     assert out["c0"].flags.writeable
 
+    # The exported data recreates the input
+    copy = ascot.data.create_bfieldquadtree2d(**out, preview=True)
+    for field in ["root", "tab1", "c0", "cn"]:
+        np.testing.assert_array_equal(getattr(copy, field), out[field])
+
 
 def test_validation_errors(ascot):
     """Invalid nx0/ny0 or out-of-bounds refinement points raise ValueError."""
@@ -418,12 +428,120 @@ def test_validation_errors(ascot):
     bphi = np.ones((10, 10)) * unyt.T
 
     with pytest.raises(ValueError):
-        ascot.data.create_bfieldquadtree2d(
-            rgrid=rgrid, zgrid=zgrid, psi=psi, bphi=bphi, nx0=3, ny0=4
+        GriddedBfieldToQuadtree(
+            ascot, rgrid=rgrid, zgrid=zgrid, psi=psi, bphi=bphi, nx0=3, ny0=4,
+            adaptive=False,
         )
 
     with pytest.raises(ValueError):
-        ascot.data.create_bfieldquadtree2d(
-            rgrid=rgrid, zgrid=zgrid, psi=psi, bphi=bphi, nx0=4, ny0=4,
-            l1_points=np.array([[10.0, 0.0]]) * unyt.m,
+        GriddedBfieldToQuadtree(
+            ascot, rgrid=rgrid, zgrid=zgrid, psi=psi, bphi=bphi, nx0=4, ny0=4,
+            l1_points=np.array([[10.0, 0.0]]) * unyt.m, adaptive=False,
         )
+
+
+def _bump_field(n: int, amplitude: float):
+    """Gridded psi and bphi of a circular field with a local bump in psi."""
+    rgrid = np.linspace(4.0, 8.0, n)
+    zgrid = np.linspace(-2.0, 2.0, n)
+    rr, zz = np.meshgrid(rgrid, zgrid, indexing="ij")
+    psi = 0.5 * ((rr - 6.0)**2 + zz**2) + amplitude * np.exp(
+        -((rr - 6.2)**2 + (zz - 0.3)**2) / 0.01
+    )
+    return {
+        "rgrid": rgrid * unyt.m,
+        "zgrid": zgrid * unyt.m,
+        "psi": psi * unyt.Wb / unyt.rad,
+        "bphi": 30.0 / rr * unyt.T,
+        "axisrz": np.array([6.0, 0.0]) * unyt.m,
+        "psilimits": np.array([0.0, 2.0]) * unyt.Wb / unyt.rad,
+    }
+
+
+def test_adaptive_smooth_field_is_not_refined(ascot):
+    """A field the coarse grid represents exactly gets no patches."""
+    template = GriddedBfieldToQuadtree(
+        ascot, **_bump_field(41, 0.0), nx0=8, ny0=8
+    )
+    assert template.report["n1"] == 0
+    assert template.report["unmet"] == []
+    assert np.all(template.data["root"] == -1)
+
+
+def test_adaptive_refines_local_feature(ascot):
+    """A local feature is refined locally until the tolerances are met."""
+    tolerances = {"psi": 1e-4, "b": 1e-3, "jac": 1e-2}
+    field = _bump_field(121, 0.01)
+    template = GriddedBfieldToQuadtree(
+        ascot, **field, nx0=12, ny0=12, tolerances=tolerances
+    )
+    report = template.report
+    assert report["unmet"] == []
+    assert report["n2"] > 0
+    refined = np.argwhere(template.data["root"] >= 0)
+    assert 0 < refined.shape[0] < 12 * 12 / 2
+    for level_error in report["max_error"].values():
+        for quantity, error in level_error.items():
+            assert error <= tolerances[quantity]
+
+    # Check the created input against the input data at random points
+    leaf = template.create_input(preview=True)
+    rng = np.random.default_rng(0)
+    r = rng.uniform(4.0, 8.0, 2000)
+    z = rng.uniform(-2.0, 2.0, 2000)
+    target = wrap_gridded_fields(
+        field["rgrid"].v, field["zgrid"].v,
+        [field["psi"].v, field["rgrid"].v[:, None] * field["bphi"].v],
+    )
+    ref = field_quantities(target, r, z)
+    bphi, brdr = evaluate(
+        r * unyt.m, 0 * unyt.rad, z * unyt.m, 0 * unyt.s, "bphi", "brdr",
+        bfield=leaf,
+    )
+    bnorm = np.linalg.norm(ref["b"], axis=-1)
+    assert np.all(np.abs(bphi.v - ref["b"][:, 1]) / bnorm < tolerances["b"])
+    assert np.all(
+        np.abs(brdr.v - ref["jac"][:, 0]) / bnorm < 2 * tolerances["jac"]
+    )
+
+
+def test_input_accuracy_estimate():
+    """The estimated accuracy of gridded data matches the true error."""
+    k = 1.5
+
+    def target(r, z, dr=0, dz=0):
+        psi = k**(dr + dz) * np.sin(k * r + dr * np.pi / 2) * np.cos(
+            k * z + dz * np.pi / 2
+        )
+        f = np.full_like(r, 30.0 if dr == dz == 0 else 0.0)
+        return np.stack([psi, f], axis=-1)
+
+    rgrid = np.linspace(4.0, 8.0, 41)
+    zgrid = np.linspace(-2.0, 2.0, 41)
+    rr, zz = np.meshgrid(rgrid, zgrid, indexing="ij")
+    fields = list(np.moveaxis(target(rr, zz), -1, 0))
+    estimate = estimate_input_accuracy(rgrid, zgrid, fields, 4, 4, 2.0)
+
+    r, z = np.random.default_rng(0).uniform(
+        [4.0, -2.0], [8.0, 2.0], (20000, 2)
+    ).T
+    est = field_quantities(wrap_gridded_fields(rgrid, zgrid, fields), r, z)
+    ref = field_quantities(target, r, z)
+    bnorm = np.linalg.norm(ref["b"], axis=-1)
+    true = np.array([
+        np.max(np.abs(est["psi"] - ref["psi"])) / 2.0,
+        np.max(np.linalg.norm(est["b"] - ref["b"], axis=-1) / bnorm),
+        np.max(np.linalg.norm(est["jac"] - ref["jac"], axis=-1) / bnorm),
+    ])
+    ratio = estimate.max(axis=(0, 1)) / true
+    assert np.all((ratio > 0.7) & (ratio < 1.5))
+
+
+def test_adaptive_tolerance_limited_by_input(ascot):
+    """With coarse input the tolerances are raised to the input accuracy."""
+    template = GriddedBfieldToQuadtree(
+        ascot, **_bump_field(25, 0.01), nx0=8, ny0=8
+    )
+    report = template.report
+    assert report["limited_by_input"] > 0
+    assert report["unmet"] == []
