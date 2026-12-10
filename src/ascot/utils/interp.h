@@ -405,9 +405,9 @@ DECLARE_TARGET_END
 int solve_compact_cubic_spline(size_t n, real c[2 * n], real f[n], int bc);
 
 /**
- * Initialize an adaptive 2D compact-spline tree by copying the data.
+ * Initialize an adaptive 2D compact-spline tree.
  *
- * @param tree Tree to initialize.
+ * @param tree Pointer to struct to be initialized.
  * @param nx0 Coarse cells in x.
  * @param ny0 Coarse cells in y.
  * @param nfield Fields stored at each point.
@@ -415,23 +415,14 @@ int solve_compact_cubic_spline(size_t n, real c[2 * n], real f[n], int bc);
  * @param n2 Number of level-2 patches.
  * @param xlim Box limits in x.
  * @param ylim Box limits in y.
- * @param root Level-1 patch of each coarse cell, or -1.
- * @param tab1 Level-2 patch of each level-1 cell, or -1.
- * @param c0 Coarse grid point data.
- * @param cn Patch point data.
- *
- * @return Zero if the initialization succeeded.
+ * @param root Level-1 patch of each coarse cell, or -1 (not copied).
+ * @param tab1 Level-2 patch of each level-1 cell, or -1 (not copied).
+ * @param c0 Coarse grid point data (not copied).
+ * @param cn Patch point data (not copied).
  */
-int Quadtree2D_init(
-    Quadtree2D *tree, int32_t nx0, int32_t ny0, int32_t nfield, int32_t n1,
-    int32_t n2, double xlim[2], double ylim[2], int32_t *root, int32_t *tab1,
+void BQuadtree2D_init(
+    BQuadtree2D *tree, size_t nx0, size_t ny0, size_t nfield, size_t n1,
+    size_t n2, double xlim[2], double ylim[2], int *root, int *tab1,
     double *c0, double *cn);
-
-/**
- * Free the arrays of a tree.
- *
- * @param tree Tree whose arrays are freed.
- */
-void Quadtree2D_free(Quadtree2D *tree);
 
 #endif

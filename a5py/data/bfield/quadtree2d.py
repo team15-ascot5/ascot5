@@ -9,32 +9,29 @@ import numpy as np
 from numpy.ctypeslib import ndpointer
 
 from a5py import utils
-from a5py.libascot import LIBASCOT, DataStruct, Quadtree2D, init_fun
+from a5py.libascot import LIBASCOT, DataStruct, BQuadtree2D, init_fun
 from a5py.exceptions import AscotMeltdownError
 from a5py.data.access import InputVariant, Leaf, TreeMixin
-
-_ARRAYS = ("root", "tab1", "c0", "cn")
-_FIELDS = ("rlim", "zlim", "axisrz", "psilimits") + _ARRAYS
 
 
 # pylint: disable=too-few-public-methods
 class Struct(DataStruct):
-    """Python wrapper for the struct in bfield_data.h."""
+    """Python wrapper for the BfieldQuadtree2D struct in bfield_data.h."""
 
     _fields_ = [
         ("axisrz", ctypes.c_double * 2),
         ("psilimits", ctypes.c_double * 2),
-        ("tree", Quadtree2D),
+        ("tree", BQuadtree2D),
         ]
 
 
 init_fun(
     "BfieldQuadtree2D_init",
     ctypes.POINTER(Struct),
-    *(5*[ctypes.c_int32]),
+    *(5*[ctypes.c_size_t]),
     *(4*[ndpointer(ctypes.c_double)]),
-    *(2*[ndpointer(ctypes.c_int32, flags="C_CONTIGUOUS")]),
-    *(2*[ndpointer(ctypes.c_double, flags="C_CONTIGUOUS")]),
+    *(2*[ndpointer(ctypes.c_int)]),
+    *(2*[ndpointer(ctypes.c_double)]),
     restype=ctypes.c_int32,
     )
 
@@ -50,71 +47,79 @@ class BfieldQuadtree2D(InputVariant):
 
     _cdata: Optional[Struct]
 
-    def _read(self, name: str) -> np.ndarray | unyt.unyt_array:
-        """Read an array from the staged struct or from the file."""
-        if self._cdata is None:
-            assert self._file is not None
-            return self._file.read(name)
-        if name in ("axisrz", "psilimits"):
-            units = "Wb/rad" if name == "psilimits" else "m"
-            return self._cdata.readonly_carray(name, (2,), units)
-        tree = self._cdata.tree
-        if name in ("rlim", "zlim"):
-            return tree.readonly_carray(
-                "xlim" if name == "rlim" else "ylim", (2,), "m"
-                )
-        n1, nfield = tree.n1, tree.nfield
-        shape = {
-            "root": (tree.nx0, tree.ny0),
-            "tab1": (n1, 64),
-            "c0": (tree.nx0 + 1, tree.ny0 + 1, nfield, 4),
-            "cn": (n1 + tree.n2, 9, 9, nfield, 4),
-        }[name]
-        if 0 in shape:
-            return np.empty(shape, dtype=np.int32 if name == "tab1" else float)
-        return tree.readonly_carray(name, shape)
-
     @property
     def rlim(self) -> unyt.unyt_array:
         """Box limits in :math:`R`."""
-        return self._read("rlim")
+        if self._cdata is not None:
+            return self._cdata.tree.readonly_carray("xlim", (2,), "m")
+        assert self._file is not None
+        return self._file.read("rlim")
 
     @property
     def zlim(self) -> unyt.unyt_array:
         """Box limits in :math:`z`."""
-        return self._read("zlim")
+        if self._cdata is not None:
+            return self._cdata.tree.readonly_carray("ylim", (2,), "m")
+        assert self._file is not None
+        return self._file.read("zlim")
 
     @property
     def axisrz(self) -> unyt.unyt_array:
         r"""Magnetic axis :math:`(R, z)` coordinates."""
-        return self._read("axisrz")
+        if self._cdata is not None:
+            return self._cdata.readonly_carray("axisrz", (2,), "m")
+        assert self._file is not None
+        return self._file.read("axisrz")
 
     @property
     def psilimits(self) -> unyt.unyt_array:
         """Poloidal flux values on the magnetic axis and on the separatrix."""
-        return self._read("psilimits")
+        if self._cdata is not None:
+            return self._cdata.readonly_carray("psilimits", (2,), "Wb/rad")
+        assert self._file is not None
+        return self._file.read("psilimits")
 
     @property
     def root(self) -> np.ndarray:
         """Level-1 patch index of each coarse cell, or -1 (nx0, ny0)."""
-        return self._read("root")
+        if self._cdata is not None:
+            tree = self._cdata.tree
+            return tree.readonly_carray("root", (tree.nx0, tree.ny0))
+        assert self._file is not None
+        return self._file.read("root")
 
     @property
     def tab1(self) -> np.ndarray:
         """Level-2 patch index of each level-1 cell, or -1 (n1, 64)."""
-        return self._read("tab1")
+        if self._cdata is not None:
+            tree = self._cdata.tree
+            return tree.readonly_carray("tab1", (tree.n1, 64))
+        assert self._file is not None
+        return self._file.read("tab1")
 
     @property
     def c0(self) -> np.ndarray:
         """Coarse grid point data (nx0+1, ny0+1, nfield, 4)."""
-        return self._read("c0")
+        if self._cdata is not None:
+            tree = self._cdata.tree
+            return tree.readonly_carray(
+                "c0", (tree.nx0 + 1, tree.ny0 + 1, tree.nfield, 4)
+                )
+        assert self._file is not None
+        return self._file.read("c0")
 
     @property
     def cn(self) -> np.ndarray:
         """Patch point data (n1+n2, 9, 9, nfield, 4)."""
-        return self._read("cn")
+        if self._cdata is not None:
+            tree = self._cdata.tree
+            return tree.readonly_carray(
+                "cn", (tree.n1 + tree.n2, 9, 9, tree.nfield, 4)
+                )
+        assert self._file is not None
+        return self._file.read("cn")
 
-    # pylint: disable=too-many-arguments
+    #pylint: disable=too-many-arguments
     def _stage(
             self, rlim: unyt.unyt_array,
             zlim: unyt.unyt_array,
@@ -125,30 +130,50 @@ class BfieldQuadtree2D(InputVariant):
             c0: np.ndarray,
             cn: np.ndarray,
             ) -> None:
-        root, tab1 = (np.ascontiguousarray(a, dtype=np.int32) for a in (root, tab1))
-        c0, cn = (np.ascontiguousarray(a, dtype=float) for a in (c0, cn))
-        n1 = tab1.shape[0]
+        # The tree uses the data in place, so it is copied here to make sure it
+        # is C-contiguous and not shared with the caller. The struct keeps the
+        # copies alive; they are released with the struct.
+        buffers = {
+            name: np.array(data, dtype=dtype, order="C", copy=True)
+            for name, data, dtype in [
+                ("root", root, np.intc), ("tab1", tab1, np.intc),
+                ("c0", c0, np.float64), ("cn", cn, np.float64),
+                ]
+            }
+        for buffer in buffers.values():
+            buffer.flags.writeable = False
+        n1 = buffers["tab1"].shape[0]
         self._cdata = Struct()
+        self._cdata._buffers = buffers
         if LIBASCOT.BfieldQuadtree2D_init(
             ctypes.byref(self._cdata), root.shape[0], root.shape[1],
             c0.shape[2], n1, cn.shape[0] - n1, rlim.v, zlim.v, axisrz.v,
-            psilimits.v, root, tab1, c0, cn,
+            psilimits.v, buffers["root"], buffers["tab1"], buffers["c0"],
+            buffers["cn"],
             ):
             self._cdata = None
             raise AscotMeltdownError("Could not initialize struct.")
 
     def _save_data(self) -> None:
         assert self._file is not None
-        for field in _FIELDS:
-            value = getattr(self, field)
-            self._file.write(field, value, compress=value.size > 0)
+        for field in [
+            "rlim", "zlim", "axisrz", "psilimits", "root", "tab1", "c0", "cn",
+        ]:
+            self._file.write(field, getattr(self, field))
 
     def export(self) -> dict[str, unyt.unyt_array | np.ndarray]:
-        return {field: getattr(self, field) for field in _FIELDS}
+        fields = [
+            "rlim", "zlim", "axisrz", "psilimits", "root", "tab1", "c0", "cn",
+        ]
+        return {field: getattr(self, field).copy() for field in fields}
 
     def stage(self) -> None:
         super().stage()
-        self._stage(**self.export())
+        self._stage(
+            rlim=self.rlim, zlim=self.zlim, axisrz=self.axisrz,
+            psilimits=self.psilimits, root=self.root, tab1=self.tab1,
+            c0=self.c0, cn=self.cn,
+            )
 
     def unstage(self) -> None:
         super().unstage()

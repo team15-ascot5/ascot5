@@ -7,7 +7,6 @@
 
 #include "defines.h"
 #include <stddef.h>
-#include <stdint.h>
 
 /**
  * Boundary conditions for the interpolation.
@@ -146,23 +145,23 @@ typedef struct
 } Linear3D;
 
 /**
- * Adaptive 2D compact-spline tree.
+ * Adaptive 2D compact-spline tree for the magnetic field.
  *
- * All arrays are C order with x (R) before y (z).
+ * All arrays are C order with x (R) before y (z). The data is not copied.
  */
 typedef struct
 {
-    int32_t nx0;    /**< Coarse cells in x.                                   */
-    int32_t ny0;    /**< Coarse cells in y.                                   */
-    int32_t nfield; /**< Fields stored at each point.                         */
-    int32_t n1;     /**< Number of level-1 patches.                           */
-    int32_t n2;     /**< Number of level-2 patches.                           */
+    size_t nx0;     /**< Coarse cells in x.                                   */
+    size_t ny0;     /**< Coarse cells in y.                                   */
+    size_t nfield;  /**< Fields stored at each point.                         */
+    size_t n1;      /**< Number of level-1 patches.                           */
+    size_t n2;      /**< Number of level-2 patches.                           */
     double xlim[2]; /**< Box limits in x.                                     */
     double ylim[2]; /**< Box limits in y.                                     */
-    int32_t *root;  /**< [nx0][ny0]: -1 or level-1 patch in [0, n1).          */
-    int32_t *tab1;  /**< [n1][64]: -1 or level-2 patch in [n1, n1+n2).        */
+    int *root;      /**< [nx0][ny0]: -1 or level-1 patch in [0, n1).          */
+    int *tab1;      /**< [n1][64]: -1 or level-2 patch in [n1, n1+n2).        */
     double *c0;     /**< Coarse grid [nx0+1][ny0+1][nfield][4].               */
     double *cn;     /**< Patches [n1+n2][9][9][nfield][4], level 1 first.     */
-} Quadtree2D;
+} BQuadtree2D;
 
 #endif

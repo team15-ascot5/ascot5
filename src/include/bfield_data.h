@@ -127,7 +127,7 @@ typedef struct
 {
     real axisrz[2];    /**< Magnetic axis (R, z) coordinates [m].             */
     real psilimits[2]; /**< Poloidal flux at axis and separatrix [Wb/rad].    */
-    Quadtree2D tree;   /**< The tree holding all fields.                      */
+    BQuadtree2D tree;  /**< The tree holding all fields.                      */
 } BfieldQuadtree2D;
 
 /**

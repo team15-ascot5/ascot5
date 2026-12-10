@@ -14,7 +14,7 @@
 /**
  * Initialize the adaptive spline-tree tokamak magnetic field data.
  *
- * Assigns the fields in the struct and copies the tree data.
+ * Assigns the fields in the struct. The tree data is not copied.
  *
  * @param bfield The struct to initialize.
  * @param nx0 Coarse cells in R.
@@ -34,12 +34,15 @@
  * @return Zero if the initialization succeeded.
  */
 int BfieldQuadtree2D_init(
-    BfieldQuadtree2D *bfield, int32_t nx0, int32_t ny0, int32_t nfield,
-    int32_t n1, int32_t n2, double rlim[2], double zlim[2], real axisrz[2],
-    real psilimits[2], int32_t *root, int32_t *tab1, double *c0, double *cn);
+    BfieldQuadtree2D *bfield, size_t nx0, size_t ny0, size_t nfield,
+    size_t n1, size_t n2, double rlim[2], double zlim[2], real axisrz[2],
+    real psilimits[2], int *root, int *tab1, double *c0, double *cn);
 
 /**
  * Free allocated resources.
+ *
+ * This is a no-op since the tree data is owned by the caller of
+ * BfieldQuadtree2D_init.
  *
  * @param bfield The struct whose fields are deallocated.
  */

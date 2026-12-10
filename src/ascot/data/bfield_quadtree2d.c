@@ -7,22 +7,25 @@
 #include "utils/interp.h"
 
 int BfieldQuadtree2D_init(
-    BfieldQuadtree2D *bfield, int32_t nx0, int32_t ny0, int32_t nfield,
-    int32_t n1, int32_t n2, double rlim[2], double zlim[2], real axisrz[2],
-    real psilimits[2], int32_t *root, int32_t *tab1, double *c0, double *cn)
+    BfieldQuadtree2D *bfield, size_t nx0, size_t ny0, size_t nfield,
+    size_t n1, size_t n2, double rlim[2], double zlim[2], real axisrz[2],
+    real psilimits[2], int *root, int *tab1, double *c0, double *cn)
 {
     bfield->axisrz[0] = axisrz[0];
     bfield->axisrz[1] = axisrz[1];
     bfield->psilimits[0] = psilimits[0];
     bfield->psilimits[1] = psilimits[1];
-    return Quadtree2D_init(
+
+    BQuadtree2D_init(
         &bfield->tree, nx0, ny0, nfield, n1, n2, rlim, zlim, root, tab1, c0,
         cn);
+    return 0;
 }
 
 void BfieldQuadtree2D_free(BfieldQuadtree2D *bfield)
 {
-    Quadtree2D_free(&bfield->tree);
+    /* The data is owned by the caller of BfieldQuadtree2D_init. */
+    (void)bfield;
 }
 
 void BfieldQuadtree2D_offload(BfieldQuadtree2D *bfield)
