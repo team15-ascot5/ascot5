@@ -12,6 +12,11 @@ from a5py import utils
 from a5py.libascot import LIBASCOT, DataStruct, BQuadtree2D, init_fun
 from a5py.exceptions import AscotMeltdownError
 from a5py.data.access import InputVariant, Leaf, TreeMixin
+from a5py.physlib.quadtree2d import (
+    EndCondition,
+    build_quadtree2d,
+    wrap_gridded_fields,
+)
 
 
 # pylint: disable=too-few-public-methods
@@ -186,14 +191,19 @@ class CreateMixin(TreeMixin):
     #pylint: disable=protected-access, too-many-arguments, too-many-locals
     def create_bfieldquadtree2d(
             self,
-            rlim: utils.ArrayLike,
-            zlim: utils.ArrayLike,
-            axisrz: utils.ArrayLike,
-            psilimits: utils.ArrayLike,
-            root: utils.ArrayLike,
-            tab1: utils.ArrayLike,
-            c0: utils.ArrayLike,
-            cn: utils.ArrayLike,
+            rgrid: utils.ArrayLike,
+            zgrid: utils.ArrayLike,
+            psi: utils.ArrayLike,
+            bphi: utils.ArrayLike,
+            nx0: int,
+            ny0: int,
+            l1_points: Optional[utils.ArrayLike]=None,
+            l2_points: Optional[utils.ArrayLike]=None,
+            br: Optional[utils.ArrayLike]=None,
+            bz: Optional[utils.ArrayLike]=None,
+            axisrz: Optional[utils.ArrayLike]=None,
+            psilimits: Optional[utils.ArrayLike]=None,
+            end_condition: EndCondition="not-a-knot",
             note: Optional[str]=None,
             activate: bool=False,
             preview: bool=False,
@@ -201,31 +211,43 @@ class CreateMixin(TreeMixin):
             ) -> BfieldQuadtree2D:
         r"""Create an axisymmetric field stored in an adaptive spline tree.
 
-        The arrays are produced by the tree builder. All arrays are indexed with
-        :math:`R` before :math:`z`. Each point stores
-        ``(f, f_RR, f_zz, f_RRzz)`` of the final field, in physical units, for
-        each field ``psi - psilimits[0]``, ``F = R*Bphi`` and optionally the
-        residual ``B_R``, ``B_z``.
+        Builds a C2-continuous hierarchical cubic B-spline quadtree from
+        tabulated 2D field data and stores the resulting compact-spline corner
+        values ``(f, f_RR, f_zz, f_RRzz)`` for ``psi - psilimits[0]``,
+        ``F = R * bphi``, and optionally residual ``br``, ``bz``.
 
         Parameters
         ----------
-        rlim : array_like (2,)
-            Box limits in :math:`R`.
-        zlim : array_like (2,)
-            Box limits in :math:`z`.
-        axisrz : array_like (2,)
-            Magnetic axis :math:`(R,z)` coordinates.
-        psilimits : array_like (2,)
+        rgrid : array_like (nr,)
+            Uniform grid in :math:`R` on which the input fields are tabulated.
+        zgrid : array_like (nz,)
+            Uniform grid in :math:`z` on which the input fields are tabulated.
+        psi : array_like (nr, nz)
+            Tabulated values of poloidal flux.
+        bphi : array_like (nr, nz)
+            Tabulated values of toroidal magnetic field.
+        nx0 : int
+            Number of coarse (level-0) cells in :math:`R` (must be >= 4).
+        ny0 : int
+            Number of coarse (level-0) cells in :math:`z` (must be >= 4).
+        l1_points : array_like (N, 2), *optional*
+            List of :math:`(R, z)` coordinates where level-1 refinement
+            (:math:`h_0 / 8`) is requested.
+        l2_points : array_like (M, 2), *optional*
+            List of :math:`(R, z)` coordinates where level-2 refinement
+            (:math:`h_0 / 64`) is requested. Level-1 patches are automatically
+            grown around level-2 patches to preserve nesting and accuracy.
+        br : array_like (nr, nz), *optional*
+            Tabulated values of residual :math:`B_R` component.
+        bz : array_like (nr, nz), *optional*
+            Tabulated values of residual :math:`B_z` component.
+        axisrz : array_like (2,), *optional*
+            Magnetic axis :math:`(R, z)` coordinates.
+        psilimits : array_like (2,), *optional*
             Poloidal flux values on the magnetic axis and on the separatrix.
-        root : array_like (nx0, ny0)
-            Level-1 patch index of each coarse cell, or -1.
-        tab1 : array_like (n1, 64)
-            Level-2 patch index (in ``[n1, n1+n2)``) of each cell of each
-            level-1 patch, or -1. Cell ``(i, j)`` of a patch is ``8*i + j``.
-        c0 : array_like (nx0+1, ny0+1, nfield, 4)
-            Coarse grid point data.
-        cn : array_like (n1+n2, 9, 9, nfield, 4)
-            Patch point data, level-1 patches first.
+        end_condition : {"not-a-knot", "natural"}, *optional*
+            Boundary condition for the level-0 cubic spline. Default is
+            ``"not-a-knot"``.
         note : str, *optional*
             A short note to document this data.
         activate : bool, *optional*
@@ -242,24 +264,66 @@ class CreateMixin(TreeMixin):
             Input variant created from the given parameters.
         """
         with utils.validate_variables() as v:
-            rlim = v.validate("rlim", rlim, (2,), "m")
-            zlim = v.validate("zlim", zlim, (2,), "m")
-            axisrz = v.validate("axisrz", axisrz, (2,), "m")
-            psilimits = v.validate("psilimits", psilimits, (2,), "Wb/rad")
-            root = v.validate(
-                "root", root, (np.shape(root)[0], -1), dtype="i4"
+            rgrid = v.validate("rgrid", rgrid, (-1,), "m")
+            zgrid = v.validate("zgrid", zgrid, (-1,), "m")
+            nx0_arr = v.validate("nx0", nx0, (), dtype="i8")
+            ny0_arr = v.validate("ny0", ny0, (), dtype="i8")
+
+        nr, nz = rgrid.size, zgrid.size
+        with_dbrz = br is not None or bz is not None
+        with utils.validate_variables() as v:
+            psi = v.validate("psi", psi, (nr, nz), "Wb/rad")
+            bphi = v.validate("bphi", bphi, (nr, nz), "T")
+            if with_dbrz:
+                br = v.validate(
+                    "br", br, (nr, nz), "T", default=np.zeros((nr, nz))
+                    )
+                bz = v.validate(
+                    "bz", bz, (nr, nz), "T", default=np.zeros((nr, nz))
+                    )
+            axisrz = v.validate(
+                "axisrz", axisrz, (2,), "m", default=np.array([6.2, 0.0])
                 )
-            tab1 = v.validate("tab1", tab1, (-1, 64), dtype="i4")
-        nx0, ny0 = root.shape
-        with utils.validate_variables() as v:
-            c0 = v.validate("c0", c0, (nx0 + 1, ny0 + 1, -1, 4))
-        with utils.validate_variables() as v:
-            cn = v.validate("cn", cn, (-1, 9, 9, c0.shape[2], 4))
+            psilimits = v.validate(
+                "psilimits", psilimits, (2,), "Wb/rad",
+                default=np.array([0.0, 0.0]),
+                )
+            l1_pts: Optional[unyt.unyt_array] = None
+            if l1_points is not None:
+                l1_pts = v.validate("l1_points", l1_points, (-1, 2), "m")
+            l2_pts: Optional[unyt.unyt_array] = None
+            if l2_points is not None:
+                l2_pts = v.validate("l2_points", l2_points, (-1, 2), "m")
+
+        utils.validate_abscissa(rgrid, "rgrid")
+        utils.validate_abscissa(zgrid, "zgrid")
+
+        rlim = rgrid[[0, -1]]
+        zlim = zgrid[[0, -1]]
+        psi_shifted = psi.v - psilimits.v[0]
+        f_tor = rgrid.v[:, None] * bphi.v
+        fields = [psi_shifted, f_tor]
+        if with_dbrz:
+            assert br is not None and bz is not None
+            fields.extend([br.v, bz.v])
+
+        target = wrap_gridded_fields(rgrid.v, zgrid.v, fields)
+        tree = build_quadtree2d(
+            target=target,
+            rlim=rlim.v,
+            zlim=zlim.v,
+            nx0=int(nx0_arr.item()),
+            ny0=int(ny0_arr.item()),
+            l1_points=None if l1_pts is None else l1_pts.v,
+            l2_points=None if l2_pts is None else l2_pts.v,
+            end_condition=end_condition,
+            grading=True,
+            )
 
         leaf = BfieldQuadtree2D(note=note)
         leaf._stage(
             rlim=rlim, zlim=zlim, axisrz=axisrz, psilimits=psilimits,
-            root=root, tab1=tab1, c0=c0, cn=cn,
+            root=tree.root, tab1=tree.tab1, c0=tree.c0, cn=tree.cn,
             )
         if preview:
             return leaf
