@@ -178,15 +178,54 @@ def test_bicubic_polynomial_exactness():
     np.testing.assert_allclose(val, exact, rtol=1e-8, atol=1e-9)
 
 
+def _leaf_edge_midpoints(tree, rlim, zlim):
+    """Return the midpoints of all interior leaf-cell edges and their normals.
+
+    Every edge of every leaf cell is included, so the seams between levels are
+    sampled at the resolution of both sides.
+    """
+    nx0, ny0 = tree.root.shape
+    h = np.array([(rlim[1] - rlim[0]) / nx0, (zlim[1] - zlim[0]) / ny0])
+    lo = np.array([rlim[0], zlim[0]])
+    leaves = []
+    for i0, j0 in np.ndindex(nx0, ny0):
+        p1 = tree.root[i0, j0]
+        if p1 < 0:
+            leaves.append((lo + (i0, j0) * h, h))
+            continue
+        for k1 in range(DIM * DIM):
+            c1 = lo + (np.array([i0, j0]) + np.array(divmod(k1, DIM)) / DIM) * h
+            if tree.tab1[p1, k1] < 0:
+                leaves.append((c1, h / DIM))
+                continue
+            for i2, j2 in np.ndindex(DIM, DIM):
+                h2 = h / DIM**2
+                leaves.append((c1 + (i2, j2) * h2, h2))
+
+    points, normals = [], []
+    for corner, size in leaves:
+        for axis in range(2):
+            for side in range(2):
+                mid = corner + size / 2
+                mid[axis] = corner[axis] + side * size[axis]
+                if lo[axis] < mid[axis] < lo[axis] + h[axis] * (nx0, ny0)[axis]:
+                    points.append(mid)
+                    normals.append(np.eye(2)[axis])
+    return np.array(points), np.array(normals)
+
+
 def test_c2_continuity_across_all_seams():
-    """Verify C0, C1, and C2 continuity across L0|L1, L1|L2, and concave seams."""
+    """Verify C0, C1, and C2 continuity across all leaf-cell edges, including
+    L0|L1, L1|L2, hanging-node and concave seams.
+
+    The quantities are evaluated at +-eps across each edge. For a C2 field the
+    difference is the smooth change over 2*eps, so it shrinks in proportion to
+    eps, whereas a discontinuity would not shrink at all. Comparing two values
+    of eps thus detects jumps far below any fixed tolerance.
+    """
     rlim = np.array([4.0, 8.0])
     zlim = np.array([-2.0, 2.0])
     nx0, ny0 = 8, 8
-    h0_r = (rlim[1] - rlim[0]) / nx0
-    h0_z = (zlim[1] - zlim[0]) / ny0
-    h1_r = h0_r / DIM
-    h1_z = h0_z / DIM
 
     # L-shaped L1 region plus nested L2 region to exercise concave corners
     l1_pts = np.array([[5.25, 0.25], [5.75, 0.25], [5.25, 0.75]])
@@ -203,78 +242,26 @@ def test_c2_continuity_across_all_seams():
         end_condition="not-a-knot",
         grading=True,
     )
+    assert np.any(tree.tab1 >= 0)
+    points, normals = _leaf_edge_midpoints(tree, rlim, zlim)
 
-    eps = 1e-9
-    # Vertical (R = const) and horizontal (z = const) L0 seams
-    r_lines = rlim[0] + np.arange(1, nx0) * h0_r
-    z_samples = np.linspace(zlim[0] + 1e-4, zlim[1] - 1e-4, 200)
-    rr_v, zz_v = np.meshgrid(r_lines, z_samples, indexing="ij")
+    def jump(eps):
+        r, z = (points + eps * normals).T
+        above, err_a = _eval_c_quadtree(
+            tree.root, tree.tab1, tree.c0, tree.cn, rlim, zlim, r, z
+        )
+        r, z = (points - eps * normals).T
+        below, err_b = _eval_c_quadtree(
+            tree.root, tree.tab1, tree.c0, tree.cn, rlim, zlim, r, z
+        )
+        assert not np.any(err_a) and not np.any(err_b)
+        return np.abs(above - below), np.max(np.abs(above), axis=0)
 
-    v_left, err_l = _eval_c_quadtree(
-        tree.root, tree.tab1, tree.c0, tree.cn, rlim, zlim, rr_v - eps, zz_v
-    )
-    v_right, err_r = _eval_c_quadtree(
-        tree.root, tree.tab1, tree.c0, tree.cn, rlim, zlim, rr_v + eps, zz_v
-    )
-    assert not np.any(err_l) and not np.any(err_r)
-    max_jump_v = np.max(np.abs(v_right - v_left), axis=(0, 1))
-    assert np.all(max_jump_v[:, :3] < 1e-6)  # f, f_R, f_z
-    assert np.all(max_jump_v[:, 3:] < 1e-4)  # f_RR, f_zz, f_Rz
-
-    z_lines = zlim[0] + np.arange(1, ny0) * h0_z
-    r_samples = np.linspace(rlim[0] + 1e-4, rlim[1] - 1e-4, 200)
-    rr_h, zz_h = np.meshgrid(r_samples, z_lines, indexing="ij")
-
-    v_bot, err_b = _eval_c_quadtree(
-        tree.root, tree.tab1, tree.c0, tree.cn, rlim, zlim, rr_h, zz_h - eps
-    )
-    v_top, err_t = _eval_c_quadtree(
-        tree.root, tree.tab1, tree.c0, tree.cn, rlim, zlim, rr_h, zz_h + eps
-    )
-    assert not np.any(err_b) and not np.any(err_t)
-    max_jump_h = np.max(np.abs(v_top - v_bot), axis=(0, 1))
-    assert np.all(max_jump_h[:, :3] < 1e-6)
-    assert np.all(max_jump_h[:, 3:] < 1e-4)
-
-    # Also test L1|L2 seams directly
-    n1 = tree.tab1.shape[0]
-    p2_mask = tree.tab1 >= n1
-    p1_ids, k1_ids = np.nonzero(p2_mask)
-    assert p1_ids.size > 0
-    r_seams_l2 = []
-    z_seams_l2 = []
-    for p1, k1 in zip(p1_ids, k1_ids):
-        i0, j0 = np.argwhere(tree.root == p1)[0]
-        i1 = int(i0) * DIM + int(k1) // DIM
-        j1 = int(j0) * DIM + int(k1) % DIM
-        r_mid = rlim[0] + (i1 + 0.5) * h1_r
-        z_mid = zlim[0] + (j1 + 0.5) * h1_z
-        r_seams_l2.append((rlim[0] + i1 * h1_r, z_mid))
-        r_seams_l2.append((rlim[0] + (i1 + 1) * h1_r, z_mid))
-        z_seams_l2.append((r_mid, zlim[0] + j1 * h1_z))
-        z_seams_l2.append((r_mid, zlim[0] + (j1 + 1) * h1_z))
-
-    rs = np.array([p[0] for p in r_seams_l2])
-    zs = np.array([p[1] for p in r_seams_l2])
-    vl, _ = _eval_c_quadtree(
-        tree.root, tree.tab1, tree.c0, tree.cn, rlim, zlim, rs - eps, zs
-    )
-    vr, _ = _eval_c_quadtree(
-        tree.root, tree.tab1, tree.c0, tree.cn, rlim, zlim, rs + eps, zs
-    )
-    assert np.max(np.abs(vr[..., :3] - vl[..., :3])) < 1e-6
-    assert np.max(np.abs(vr[..., 3:] - vl[..., 3:])) < 1e-4
-
-    rs = np.array([p[0] for p in z_seams_l2])
-    zs = np.array([p[1] for p in z_seams_l2])
-    vb, _ = _eval_c_quadtree(
-        tree.root, tree.tab1, tree.c0, tree.cn, rlim, zlim, rs, zs - eps
-    )
-    vt, _ = _eval_c_quadtree(
-        tree.root, tree.tab1, tree.c0, tree.cn, rlim, zlim, rs, zs + eps
-    )
-    assert np.max(np.abs(vt[..., :3] - vb[..., :3])) < 1e-6
-    assert np.max(np.abs(vt[..., 3:] - vb[..., 3:])) < 1e-4
+    # (f, f_R, f_z, f_RR, f_zz, f_Rz) of each field at each point. Reducing
+    # eps 100-fold reduces the difference 100-fold, except for rounding.
+    jump_large, scale = jump(1e-7)
+    jump_small, _ = jump(1e-9)
+    assert np.all(jump_small <= 0.02 * jump_large + 1e-10 * scale)
 
 
 def test_refinement_reduces_error():
